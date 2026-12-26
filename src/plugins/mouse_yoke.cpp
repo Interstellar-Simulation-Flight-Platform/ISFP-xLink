@@ -52,4 +52,12 @@ void MouseYokeManager::SetHidden(bool hidden) {
         : "ISFP-xLink:MouseYoke:Crosshair restored (eq_pfc_yoke=0)\n");
 }
 
+// Re-assert eq_pfc_yoke every frame
+// X-Plane periodically resets this dataref, so a one-time write loses
+// effect after a few minutes; keep writing it in the flight loop
+void MouseYokeManager::Apply() {
+    if (!initialized_ || !s_eq_pfc) return;
+    XPLMSetDatai(s_eq_pfc, hidden_ ? 1 : 0);
+}
+
 } // namespace ISFP

@@ -2,6 +2,7 @@
 #include "utils.h"
 #include <windows.h>
 #include <cmath>
+#include <chrono>
 #include <algorithm>
 #include <cctype>
 
@@ -9,6 +10,14 @@
 #include "logger.h"
 
 namespace ISFP {
+
+// ==================== Profiles Path ====================
+std::string GetProfilesPath() {
+    char xp_root[512] = { 0 };
+    XPLMGetSystemPath(xp_root);
+    std::filesystem::path profiles = std::filesystem::path(xp_root) / "Resources" / "plugins" / "ISFP_xLink" / "Profiles";
+    return profiles.string();
+}
 
 // ==================== Hotkey Display ====================
 std::string GetHotkeyDisplayName(const HotkeyBinding& hk) {
@@ -112,6 +121,12 @@ bool IsGameInputBlocked() {
     if (ImGui::GetIO().WantCaptureKeyboard)
         return true;
     return false;
+}
+
+// ==================== Steady Clock ====================
+double SteadyNowSeconds() {
+    static const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
 } // namespace ISFP

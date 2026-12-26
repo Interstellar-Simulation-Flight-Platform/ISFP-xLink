@@ -1,5 +1,5 @@
-#ifndef IMGUI_UTILS_H
-#define IMGUI_UTILS_H
+#ifndef IMGUi_Utils_H
+#define IMGUi_Utils_H
 
 #include <string>
 #include <imgui.h>
@@ -48,5 +48,5 @@ void DrawRoundedRectFilled(const ImVec2& p_min, const ImVec2& p_max,
 
 } // namespace ISFP
 
-#endif // IMGUI_UTILS_H
+#endif // IMGUi_Utils_H
 

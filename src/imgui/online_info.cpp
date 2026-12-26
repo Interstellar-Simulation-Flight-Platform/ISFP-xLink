@@ -1,4 +1,5 @@
 #include <imgui.h>
+#include "network_manager.h"
 #include "imgui_manager.h"
 #include "logger.h"
 
@@ -38,7 +39,7 @@ void ImGuiManager::RenderPlayersPage() {
             if (ImGui::CollapsingHeader(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
                 ImGui::Text("  %s: %s", GetText(StringID::Aircraft), p.aircraft.c_str());
                 ImGui::Text("  %s: %.4f, %.4f", GetText(StringID::Latitude), p.latitude, p.longitude);
-                ImGui::Text("  %s: %.0f ft", GetText(StringID::Altitude), p.altitude_msl);
+                ImGui::Text("  %s: %.0f ft", GetText(StringID::Altitude), p.altitude_msl * 3.28084);
                 ImGui::Text("  %s: %.1f\xB0  %s: %.0f kts",
                     GetText(StringID::Heading), p.heading,
                     GetText(StringID::Speed), p.groundspeed);

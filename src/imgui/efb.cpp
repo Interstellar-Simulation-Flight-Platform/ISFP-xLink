@@ -1,4 +1,5 @@
 #include <imgui.h>
+#include "network_manager.h"
 #include "imgui_manager.h"
 #include <nlohmann/json.hpp>
 #include <XPLMUtilities.h>
@@ -179,8 +180,14 @@ void ImGuiManager::RenderFlightInquiryPage() {
                 req["airac"] = airac_list_[airac_index_].value;
             }
             std::string req_str = req.dump();
-            g_network->SendJson(req_str);
+            {
+                // Drop the previous answer so the UI shows "Querying..."
+                // until the new response arrives.
+                std::lock_guard<std::mutex> lock(g_efb_route_mutex);
+                g_efb_route_result.clear();
+            }
             route_query_time_ = XPLMGetElapsedTime();
+            g_network->SendJson(req_str);
             Logger::ImGui(("ISFP-xLink:Inquiry:Route query sent: " + req_str + "\n").c_str());
         }
     }
@@ -277,8 +284,14 @@ void ImGuiManager::RenderFlightInquiryPage() {
             req["type"] = "Query:Weather";
             req["apt"] = std::string(wx_buf_);
             std::string req_str = req.dump();
-            g_network->SendJson(req_str);
+            {
+                // Drop the previous answer so the UI shows "Querying..."
+                // until the new response arrives.
+                std::lock_guard<std::mutex> lock(g_efb_weather_mutex);
+                g_efb_weather_result.clear();
+            }
             weather_query_time_ = XPLMGetElapsedTime();
+            g_network->SendJson(req_str);
             Logger::ImGui(("ISFP-xLink:Inquiry:Weather query sent: " + req_str + "\n").c_str());
         }
     }

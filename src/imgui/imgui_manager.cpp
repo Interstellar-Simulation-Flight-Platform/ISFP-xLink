@@ -1,6 +1,13 @@
 #include "imgui_manager.h"
-#include "isfp_plugin.h"
+#include "isfp_base.h"
+#include "config_manager.h"
+#include "network_manager.h"
+#include "simulator_data_manager.h"
+#include "mapping/csl_manager.h"
+#include "mapping/light_simulator.h"
+#include "mapping/wakeflow.h"
 #include "mouse_yoke.h"
+#include "nav_display.h"
 #include "utils.h"
 
 #include "imgui.h"
@@ -50,14 +57,14 @@ static int KeySnifferCallback(char inChar, XPLMKeyFlags inFlags, char inVirtualK
 // No-op draw callback for XPLM mouse capture window
 void NoOpDraw(XPLMWindowID, void*) {}
 
-// XPLM mouse capture callback - only consumes clicks that fall within the
-// ImGui window bounds, so the user can still interact with X-Plane outside it.
+// XPLM mouse capture callback - consumes clicks that fall within the
+// ImGui window bounds or the nav display window bounds, so the user can
+// still interact with X-Plane outside them.
 int MouseCaptureHandler(XPLMWindowID window, int x, int y, int mouse, void* refcon) {
     ImGuiManager* self = static_cast<ImGuiManager*>(refcon);
     if (!self) return 0;
+    // Main UI window hit-test (only when visible)
     if (self->IsVisible()) {
-        // X-Plane coordinates: y-up, bottom-left origin.
-        // imgui_win_x_ = left, imgui_win_y_ = bottom edge
         int wx = self->imgui_win_x_;
         int wy = self->imgui_win_y_;
         int ww = self->imgui_win_w_;
@@ -65,10 +72,98 @@ int MouseCaptureHandler(XPLMWindowID window, int x, int y, int mouse, void* refc
         if (x >= wx && x <= wx + ww && y >= wy && y <= wy + wh) {
             return 1; // consumed - inside the ImGui window
         }
-        // Click is outside the ImGui window → let X-Plane process it
-        return 0;
+    }
+    // Nav display window hit-test (all buttons; nav uses left-drag pan,
+    // right-drag rotate — clicks must not pass through to X-Plane)
+    if (self->nav_win_valid_ && g_navdisplay && g_navdisplay_enabled.load()) {
+        if (!(self->nav_win_left_ == 0 && self->nav_win_right_ == 0 &&
+              self->nav_win_top_ == 0 && self->nav_win_bottom_ == 0)) {
+            bool inside = (x >= self->nav_win_left_ && x <= self->nav_win_right_ &&
+                           y >= self->nav_win_bottom_ && y <= self->nav_win_top_);
+            if (inside) {
+                // Limited logging to verify the nav rect is hit correctly
+                static int s_nav_hits = 0;
+                if (++s_nav_hits <= 5 || s_nav_hits % 200 == 0) {
+                    char buf[160];
+                    snprintf(buf, sizeof(buf),
+                             "ISFP-xLink:NavCapture: hit rect=(%d,%d,%d,%d) at (%d,%d)",
+                             self->nav_win_left_, self->nav_win_bottom_,
+                             self->nav_win_right_, self->nav_win_top_, x, y);
+                    Logger::ImGui(buf);
+                }
+                return 1; // consumed - inside the nav window
+            }
+        }
     }
     return 0;
+}
+
+// Right-click capture for the nav display window: consumes right clicks
+// inside the nav rect so they don't pass through to X-Plane (the nav uses
+// right-drag to rotate the view).
+static int NavClickHandler(XPLMWindowID window, int x, int y, int mouse, void* refcon) {
+    ImGuiManager* self = static_cast<ImGuiManager*>(refcon);
+    if (!self) return 0;
+    if (!self->nav_win_valid_ || !g_navdisplay || !g_navdisplay_enabled.load()) return 0;
+    // Zero-area rect means the window is hidden — don't intercept
+    if (self->nav_win_left_ == 0 && self->nav_win_right_ == 0 &&
+        self->nav_win_top_ == 0 && self->nav_win_bottom_ == 0) return 0;
+    bool inside = (x >= self->nav_win_left_ && x <= self->nav_win_right_ &&
+                   y >= self->nav_win_bottom_ && y <= self->nav_win_top_);
+    return inside ? 1 : 0; // consume all clicks inside the nav window
+}
+
+// XPLM mouse wheel callback - consumes wheel events inside the nav display
+// window and feeds them directly to the nav camera (prevents zoom stutter
+// and avoids relying on Win32 message draining).
+// The callback's x/y and the reported nav_win_* rect both use X-Plane
+// screen coords (y-up, bottom-left origin), so no conversion is needed.
+static int NavWheelHandler(XPLMWindowID window, int x, int y, int wheel, int clicks, void* refcon) {
+    ImGuiManager* self = static_cast<ImGuiManager*>(refcon);
+    if (!self) return 0;
+    if (!self->nav_win_valid_ || !g_navdisplay) return 0;
+    // A zero-area rect means the window is hidden — don't intercept
+    if (self->nav_win_left_ == 0 && self->nav_win_right_ == 0 &&
+        self->nav_win_top_ == 0 && self->nav_win_bottom_ == 0) return 0;
+
+    bool inside = (x >= self->nav_win_left_ && x <= self->nav_win_right_ &&
+                   y >= self->nav_win_bottom_ && y <= self->nav_win_top_);
+    if (!inside) return 0;
+
+    // vertical wheel: +clicks = scroll up = zoom in
+    if (wheel == 0) g_navdisplay->ApplyWheel(clicks);
+    return 1; // consumed - inside nav display
+}
+
+// XPLM cursor callback (XP11.10+): the SDK asks this window for the cursor
+// whenever the mouse is over it — the capture window is full-screen, so it
+// fires at every mouse position. Inside the ImGui/nav rects we force the
+// default arrow so the sim never shows its hover hand over in-game objects;
+// outside (or when both windows are hidden) we hand the cursor back to the
+// sim, which restores its normal hand-over-clickable logic.
+static XPLMCursorStatus MouseCursorHandler(XPLMWindowID window, int x, int y,
+                                           void* refcon) {
+    ImGuiManager* self = static_cast<ImGuiManager*>(refcon);
+    if (!self) return xplm_CursorDefault;
+    // Main UI window rect (only when visible)
+    if (self->IsVisible()) {
+        if (x >= self->imgui_win_x_ && x <= self->imgui_win_x_ + self->imgui_win_w_ &&
+            y >= self->imgui_win_y_ && y <= self->imgui_win_y_ + self->imgui_win_h_)
+            return xplm_CursorArrow;
+    }
+    // Nav display rect (zero-area rect means the window is hidden)
+    if (self->nav_win_valid_ && g_navdisplay && g_navdisplay_enabled.load() &&
+        !(self->nav_win_left_ == 0 && self->nav_win_right_ == 0 &&
+          self->nav_win_top_ == 0 && self->nav_win_bottom_ == 0)) {
+        if (x >= self->nav_win_left_ && x <= self->nav_win_right_ &&
+            y >= self->nav_win_bottom_ && y <= self->nav_win_top_)
+            return xplm_CursorArrow;
+    }
+    // Fallback: ImGui surfaces not covered by the rects (popups, combo
+    // dropdowns, toast overlay) — WantCaptureMouse reflects all of them
+    if (ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureMouse)
+        return xplm_CursorArrow;
+    return xplm_CursorDefault;
 }
 
 // ==================== Localization Strings ====================
@@ -105,6 +200,7 @@ static const char* const kStringsEN[(int)ImGuiManager::StringID::COUNT] = {
     "ISFP-UI-Panel",           // ISFPBridgeTitle
     "Shortcut",                // ToggleUIHotkey
     "Show/Hide Mouse Roller",  // ToggleMouseRollerHotkey
+    "Show/Hide Nav Display",   // ToggleNavDisplayHotkey
     "Click to bind",           // HotkeyBind
     "Press keys...", // HotkeyBinding
     "Unbound",                 // HotkeyUnbound
@@ -144,6 +240,7 @@ static const char* const kStringsCN[(int)ImGuiManager::StringID::COUNT] = {
     "ISFP-UI\xe9\x9d\xa2\xe6\x9d\xbf", // ISFPBridgeTitle: ISFP-UI面板
     "\xe5\xbf\xab\xe6\x8d\xb7\xe9\x94\xae", // ToggleUIHotkey: 快捷键
     "\xe6\x98\xbe\xe7\xa4\xba/\xe9\x9a\x90\xe8\x97\x8f\xe8\x88\xb5\xe9\x9d\xa2\xe8\x81\x94\xe5\x8a\xa8\xe6\xa1\x86", // ToggleMouseRollerHotkey: 显示/隐藏舵面联动框
+    "\xe6\x98\xbe\xe7\xa4\xba/\xe9\x9a\x90\xe8\x97\x8f\xe5\xaf\xbc\xe8\x88\xaa\xe6\x98\xbe\xe7\xa4\xba", // ToggleNavDisplayHotkey: 显示/隐藏导航显示
     "\xe7\x82\xb9\xe5\x87\xbb\xe7\xbb\x91\xe5\xae\x9a", // HotkeyBind: 点击绑定
     "\xe8\xaf\xb7\xe6\x8c\x89\xe4\xb8\x8b\xe6\x8c\x89\xe9\x94\xae...", // HotkeyBinding: 请按下按键...
     "\xe6\x9c\xaa\xe7\xbb\x91\xe5\xae\x9a", // HotkeyUnbound: 未绑定
@@ -219,6 +316,10 @@ ImGuiManager::~ImGuiManager() { Shutdown(); }
 
 void ImGuiManager::ResetClipboardFlag() { s_clipboard_set_this_frame = false; }
 bool ImGuiManager::WasClipboardSetThisFrame() const { return s_clipboard_set_this_frame; }
+
+bool ImGuiManager::IsTextInputActive() const {
+    return ImGui::GetIO().WantCaptureKeyboard;
+}
 
 bool ImGuiManager::Initialize() {
     if (initialized_) return true;
@@ -379,6 +480,9 @@ bool ImGuiManager::Initialize() {
         capParams.visible = 1;
         capParams.drawWindowFunc = NoOpDraw;
         capParams.handleMouseClickFunc = MouseCaptureHandler;
+        capParams.handleRightClickFunc = NavClickHandler;
+        capParams.handleMouseWheelFunc = NavWheelHandler;
+        capParams.handleCursorFunc = MouseCursorHandler;
         capParams.refcon = this;
         capParams.decorateAsFloatingWindow = 0;
         mouse_capture_window_ = (void*)XPLMCreateWindowEx(&capParams);
@@ -469,12 +573,21 @@ static bool IsGameInFocus() {
 }
 
 void ImGuiManager::CheckGlobalHotkey() {
-    // Block hotkey while binding popup is open
-    if (binding_mode_) return;
-    // Block hotkey when an ImGui input widget has focus (prevent accidental toggle while typing)
-    if (ImGui::IsAnyItemActive()) return;
+    // Block hotkey while binding popup is open. Record the key as already
+    // handled so releasing the bind key cannot toggle the UI immediately
+    // after the popup closes.
+    if (binding_mode_) { hotkey_was_down_ = true; return; }
+    // Block hotkey when an ImGui input widget has focus (prevent accidental
+    // toggle while typing). The ImGui-state gates apply ONLY while the panel
+    // is rendered: when hidden, ImGui frames stop at the hide click, so
+    // IsAnyItemActive/WantTextInput would read stale values from that frame
+    // forever (the X-close click leaves the close button as ActiveId) and
+    // permanently block every hotkey.
+    if (visible_ && (ImGui::IsAnyItemActive() || ImGui::GetIO().WantTextInput)) {
+        hotkey_was_down_ = true; return;
+    }
     // Ignore when game is not in focus (e.g. Alt+Tab)
-    if (!IsGameInFocus()) return;
+    if (!IsGameInFocus()) { hotkey_was_down_ = true; return; }
 
     // Always check global hotkey, even when UI is hidden
     bool shift_down = (GetAsyncKeyState(VK_SHIFT) < 0);
@@ -510,17 +623,20 @@ void ImGuiManager::CheckGlobalHotkey() {
         ToggleVisibility();
         SyncMenuCheckmarks();
     }
-    hotkey_was_down_ = key_down || (modifiers_match && key_down);
+    hotkey_was_down_ = key_down;
 }
 
 void ImGuiManager::CheckGlobalMouseRollerHotkey() {
     if (g_mouseyoke_hotkey.vkey == 0) return; // not bound
-    // Block while binding popup is open
-    if (binding_mode_) return;
-    // Block hotkey when an ImGui input widget has focus
-    if (ImGui::IsAnyItemActive()) return;
+    // Block while binding popup is open (mark as handled to avoid a stale edge)
+    if (binding_mode_) { mouseyoke_hk_was_down_ = true; return; }
+    // ImGui-state gates only apply while the panel is rendered (see
+    // CheckGlobalHotkey) - stale frozen state when hidden blocks hotkeys.
+    if (visible_ && (ImGui::IsAnyItemActive() || ImGui::GetIO().WantTextInput)) {
+        mouseyoke_hk_was_down_ = true; return;
+    }
     // Ignore when game is not in focus
-    if (!IsGameInFocus()) return;
+    if (!IsGameInFocus()) { mouseyoke_hk_was_down_ = true; return; }
 
     bool shift_down = (GetAsyncKeyState(VK_SHIFT) < 0);
     bool ctrl_down  = (GetAsyncKeyState(VK_CONTROL) < 0);
@@ -541,6 +657,43 @@ void ImGuiManager::CheckGlobalMouseRollerHotkey() {
         }
     }
     mouseyoke_hk_was_down_ = key_down;
+}
+
+// Nav display hotkey — previously polled in main.cpp's flight loop, which
+// caused the same key press to be handled twice (once at 10 Hz, once per
+// rendered frame). It is now handled here together with the other hotkeys.
+void ImGuiManager::CheckGlobalNavDisplayHotkey() {
+    if (g_navdisplay_hotkey.vkey == 0) return; // not bound
+    if (binding_mode_) { navdisplay_hk_was_down_ = true; return; }
+    // ImGui-state gates only apply while the panel is rendered (see
+    // CheckGlobalHotkey) - stale frozen state when hidden blocks hotkeys.
+    if (visible_ && (ImGui::IsAnyItemActive() || ImGui::GetIO().WantTextInput)) {
+        navdisplay_hk_was_down_ = true; return;
+    }
+    if (!IsGameInFocus()) { navdisplay_hk_was_down_ = true; return; }
+
+    bool shift_down = (GetAsyncKeyState(VK_SHIFT) < 0);
+    bool ctrl_down  = (GetAsyncKeyState(VK_CONTROL) < 0);
+    bool alt_down   = (GetAsyncKeyState(VK_MENU) < 0);
+
+    bool mods_match = (shift_down == g_navdisplay_hotkey.shift &&
+                       ctrl_down  == g_navdisplay_hotkey.ctrl &&
+                       alt_down   == g_navdisplay_hotkey.alt);
+    bool key_down = mods_match && (GetAsyncKeyState(g_navdisplay_hotkey.vkey) < 0);
+
+    if (key_down && !navdisplay_hk_was_down_) {
+        bool new_val = !g_navdisplay_enabled.load();
+        g_navdisplay_enabled = new_val;
+        if (g_navdisplay) g_navdisplay->SetVisible(new_val);
+        if (g_config) {
+            g_config->SetBool("plugin.navdisplay.enabled", new_val);
+            g_config->Save();
+        }
+        Logger::Main((std::string)"ISFP-xLink:NavDisplay:快捷键切换 -> " +
+                     (new_val ? "显示" : "隐藏") + "\n");
+        SyncMenuCheckmarks();
+    }
+    navdisplay_hk_was_down_ = key_down;
 }
 
 void ImGuiManager::HandleKeyBindingCapture() {
@@ -644,6 +797,7 @@ void ImGuiManager::Render() {
     // Always check global hotkeys (works even when UI is hidden)
     CheckGlobalHotkey();
     CheckGlobalMouseRollerHotkey();
+    CheckGlobalNavDisplayHotkey();
 
     // Close binding popup if UI is hidden
     if (!visible_ && binding_mode_) {
@@ -656,7 +810,25 @@ void ImGuiManager::Render() {
         bind_peak_alt_ = false;
     }
 
-    if (!initialized_ || !visible_) {
+    // Nav display can render even when the main UI is hidden
+    bool nav_only = !visible_ && g_navdisplay && g_navdisplay_enabled.load();
+
+    // The full-screen capture window exists to route mouse events through our
+    // hit-test, so it must only be kept on top while there is something to
+    // capture: the main UI or the nav display. When both are hidden, hide it
+    // entirely; otherwise the invisible full-screen window stays on top and
+    // blocks mouse clicks and wheel scrolling in X-Plane.
+    bool need_capture = visible_ || nav_only;
+    if (initialized_ && mouse_capture_window_) {
+        if (need_capture) {
+            XPLMSetWindowIsVisible((XPLMWindowID)mouse_capture_window_, 1);
+            XPLMBringWindowToFront((XPLMWindowID)mouse_capture_window_);
+        } else {
+            XPLMSetWindowIsVisible((XPLMWindowID)mouse_capture_window_, 0);
+        }
+    }
+
+    if (!initialized_ || (!visible_ && !nav_only)) {
         // Ensure stale capture flags don't linger after the UI is hidden —
         // otherwise the key sniffer blocks X-Plane keys permanently.
         if (initialized_) {
@@ -828,7 +1000,21 @@ void ImGuiManager::Render() {
         // Render()/EndFrame() clears io.MouseWheel later, but NewFrame() already
         // read it by then, so the scrollbar scrolls correctly.
         io.MouseWheel = 0.0f;
-        if (imgui_win_w_ > 0 && imgui_win_h_ > 0) {
+        // Drain wheel when over the main UI OR the nav display window
+        bool in_nav = false;
+        if (g_navdisplay && g_navdisplay_enabled.load() && nav_win_valid_) {
+            POINT pt;
+            GetCursorPos(&pt);
+            // Convert the OS cursor (y-down, top-left origin) to X-Plane
+            // coords (y-up, bottom-left origin) so the nav rect test matches
+            // the XPLM callbacks. Without this the test always fails.
+            int sw, sh;
+            XPLMGetScreenSize(&sw, &sh);
+            int y_xp = sh - (int)pt.y;
+            in_nav = (pt.x >= nav_win_left_ && pt.x <= nav_win_right_ &&
+                      y_xp >= nav_win_bottom_ && y_xp <= nav_win_top_);
+        }
+        if ((imgui_win_w_ > 0 && imgui_win_h_ > 0) || in_nav) {
             int tmp_w, sh;
             XPLMGetScreenSize(&tmp_w, &sh);
             float ui_top = (float)(sh - imgui_win_y_ - imgui_win_h_);
@@ -837,7 +1023,7 @@ void ImGuiManager::Render() {
                           io.MousePos.x <  (float)(imgui_win_x_ + imgui_win_w_) &&
                           io.MousePos.y >= ui_top &&
                           io.MousePos.y <  ui_bot);
-            if (in_ui) {
+            if (in_ui || in_nav) {
                 MSG msg;
                 while (PeekMessage(&msg, nullptr, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE)) {
                     short wheel_delta = GET_WHEEL_DELTA_WPARAM(msg.wParam);
@@ -855,7 +1041,15 @@ void ImGuiManager::Render() {
 #pragma warning(push)
 #pragma warning(disable: 2712)
         __try {
-            RenderMainWindow();
+            // Nav display window (independent of main UI visibility)
+            if (g_navdisplay && g_navdisplay_enabled.load()) {
+                g_navdisplay->Render();
+            }
+
+            // Main window: only render when actually visible
+            if (visible_) {
+                RenderMainWindow();
+            }
             RenderHotkeyBindingPopup();
             RenderToastOverlay();
 
@@ -881,18 +1075,6 @@ void ImGuiManager::Render() {
             ImGui::GetIO().WantCaptureMouse = false;
         }
 
-        // Keep default arrow cursor in UI (no hand/pointer over clickable items)
-        if (!io.MouseDrawCursor && imgui_win_w_ > 0 && imgui_win_h_ > 0) {
-            int tmp_w, screen_h;
-            XPLMGetScreenSize(&tmp_w, &screen_h);
-            float ui_top = (float)(screen_h - imgui_win_y_ - imgui_win_h_);
-            float ui_bot = (float)(screen_h - imgui_win_y_);
-            bool in_ui = (io.MousePos.x >= (float)imgui_win_x_ && io.MousePos.x < (float)(imgui_win_x_ + imgui_win_w_) &&
-                          io.MousePos.y >= ui_top && io.MousePos.y < ui_bot);
-            if (in_ui) {
-                SetCursor(LoadCursor(nullptr, IDC_ARROW));
-            }
-        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Logger::ImGui("ISFP-xLink:ImGui:CRASHED during render\n");
         // If the ImGui context was destroyed out from under us, mark backend

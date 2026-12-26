@@ -3,7 +3,7 @@
  * Manages X-Plane DataRefs reading and writing
  */
 
-#include "isfp_plugin.h"
+#include "simulator_data_manager.h"
 #include <cmath>
 #include "logger.h"
 
@@ -107,8 +107,11 @@ FlightData DataRefManager::GetFlightData() {
     data.elevation = dr_elevation_ ? XPLMGetDatad(dr_elevation_) : 0.0;
     
     // Read attitude (convert to radians)
-    data.pitch = dr_pitch_ ? XPLMGetDataf(dr_pitch_) * 3.14159f / 180.0f : 0.0f;
-    data.bank = dr_roll_ ? XPLMGetDataf(dr_roll_) * 3.14159f / 180.0f : 0.0f;
+    // 姿态单位统一为度, 与 PBH 编码及模型绘制约定一致
+    data.pitch = dr_pitch_ ? XPLMGetDataf(dr_pitch_) : 0.0f;
+    data.bank = dr_roll_ ? XPLMGetDataf(dr_roll_) : 0.0f;
+    // 接地标志: 离地高度低于 1 米视为在地面
+    data.on_ground = dr_altitude_agl_ && XPLMGetDatad(dr_altitude_agl_) < 1.0;
     data.heading = dr_heading_ ? XPLMGetDataf(dr_heading_) : 0.0f;
     
     // Read speed
@@ -130,14 +133,9 @@ FlightData DataRefManager::GetFlightData() {
     data.com2_freq = dr_com2_freq_ ? XPLMGetDatai(dr_com2_freq_) * 10 : 0;
     data.transponder = dr_transponder_ ? XPLMGetDatai(dr_transponder_) : 0;
     
-    // Read transponder mode (0=Off, 1=Standby, 2=Reply, 3=ALT)
-    if (dr_transponder_mode_) {
-        int mode[1];
-        XPLMGetDatavi(dr_transponder_mode_, mode, 0, 1);
-        data.squawk_mode = (mode[0] >= 2) ? "N" : "S";
-    } else {
-        data.squawk_mode = "S";
-    }
+    // 应答机模式 dataref 是标量 int, 必须用 XPLMGetDatai 读
+    const int tp_mode = dr_transponder_mode_ ? XPLMGetDatai(dr_transponder_mode_) : -1;
+    data.squawk_mode = (tp_mode >= 2) ? "N" : "S";
     
     // Read landing gear status
     if (dr_gear_deploy_) {

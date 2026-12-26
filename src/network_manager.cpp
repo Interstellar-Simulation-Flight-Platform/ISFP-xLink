@@ -3,7 +3,8 @@
  * X-Plane plugin acts as server, Python app connects as client
  */
 
-#include "isfp_plugin.h"
+#include "network_manager.h"
+#include "mapping/csl_manager.h"
 #include "utils.h"
 #include <mutex>
 #include <sstream>
@@ -13,10 +14,18 @@
 
 namespace ISFP {
 
-    // External CSL & player data access
-    extern CSLManager* g_csl;
-    extern std::mutex g_player_mutex;
-    extern std::vector<FlightData> g_valid_players;
+    // External CSL & player data access (globals in isfp_base.h / csl_manager.h)
+
+    // Clear every piece of data that came from the client. Used when the
+    // client disconnects so the UI cannot keep showing stale players/ATC
+    // lists or a previous EFB query result.
+    static void ClearRemoteData() {
+        { std::lock_guard<std::mutex> l(g_player_mutex);      g_valid_players.clear(); }
+        { std::lock_guard<std::mutex> l(g_draw_mutex);        g_draw_players.clear(); }
+        { std::lock_guard<std::mutex> l(g_atc_mutex);         g_atc_list.clear(); }
+        { std::lock_guard<std::mutex> l(g_efb_route_mutex);   g_efb_route_result.clear(); }
+        { std::lock_guard<std::mutex> l(g_efb_weather_mutex); g_efb_weather_result.clear(); }
+    }
 
     NetworkManager::NetworkManager()
         : listen_socket_(INVALID_SOCKET)
@@ -104,16 +113,8 @@ namespace ISFP {
                     break;
 
                 case MainThreadTaskType::CLEAR_PLAYER_DATA:
-                    {
-                        std::lock_guard<std::mutex> data_lock(g_player_mutex);
-                        g_valid_players.clear();
-                        Logger::Network("ISFP-xLink:CSL:已清空玩家数据列表\n");
-                    }
-                    {
-                        std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
-                        g_draw_players.clear();
-                        Logger::Network("ISFP-xLink:CSL:已清空绘制数据列表\n");
-                    }
+                    ClearRemoteData();
+                    Logger::Network("ISFP-xLink:CSL:已清空玩家/管制/查询数据\n");
                     break;
 
                 case MainThreadTaskType::DESTROY_AND_CLEAR:
@@ -121,16 +122,8 @@ namespace ISFP {
                         g_csl->DestroyAllAircraft();
                         Logger::Network("ISFP-xLink:CSL:已销毁所有飞机模型\n");
                     }
-                    {
-                        std::lock_guard<std::mutex> data_lock(g_player_mutex);
-                        g_valid_players.clear();
-                        Logger::Network("ISFP-xLink:CSL:已清空玩家数据列表\n");
-                    }
-                    {
-                        std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
-                        g_draw_players.clear();
-                        Logger::Network("ISFP-xLink:CSL:已清空绘制数据列表\n");
-                    }
+                    ClearRemoteData();
+                    Logger::Network("ISFP-xLink:CSL:已销毁模型并清空全部远端数据\n");
                     break;
             }
 
@@ -260,27 +253,30 @@ namespace ISFP {
                 SOCKET new_client = accept(listen_socket_, (sockaddr*)&client_addr, &addr_len);
 
                 if (new_client != INVALID_SOCKET) {
-                    // Already have a client → reject this one immediately
-                    if (client_connected_) {
-                        Logger::Network("ISFP-xLink:Client:客户端已连接，连接被拒绝\n");
-                        closesocket(new_client);
-                        continue;
-                    }
-
-                    std::lock_guard<std::mutex> lock(socket_mutex_);
-                    client_socket_ = new_client;
-                    client_connected_ = true;
-
                     // Disable Nagle's algorithm for low-latency data
                     int nodelay = 1;
-                    setsockopt(client_socket_, IPPROTO_TCP, TCP_NODELAY, (char*)&nodelay, sizeof(nodelay));
+                    setsockopt(new_client, IPPROTO_TCP, TCP_NODELAY, (char*)&nodelay, sizeof(nodelay));
+
+                    // 占用检查移入锁内: 检查在锁外时两个并发连接可同时通过,
+                    // 第二个覆盖 client_socket_, 第一个 socket 句柄泄漏 (M2)
+                    {
+                        std::lock_guard<std::mutex> lock(socket_mutex_);
+                        if (client_connected_) {
+                            Logger::Network("ISFP-xLink:Client:客户端已连接，连接被拒绝\n");
+                            closesocket(new_client);
+                            continue;
+                        }
+                        client_socket_ = new_client;
+                        client_connected_ = true;
+                    }
 
                     StartRcvThread();
                     Logger::Network("ISFP-xLink:Client:客户端已连接\n");
 
-                    // Send welcome handshake
+                    // Send welcome handshake (new_client 即使已被 StopRcvThread
+                    // 关闭也只是 send 报错, 无害)
                     std::string welcome = "{\"type\":\"connected\",\"version\":" + std::to_string(PLUGIN_VERSION) + "}\n";
-                    send(client_socket_, welcome.c_str(), (int)welcome.length(), 0);
+                    send(new_client, welcome.c_str(), (int)welcome.length(), 0);
                 }
             }
         }
@@ -320,7 +316,8 @@ namespace ISFP {
         json << "\"squark\":\"" << data.squawk_mode << "\",";
         json << "\"gear_deploy\":" << data.gear_deploy << ",";
         json << "\"flaps_ratio\":" << data.flaps_ratio << ",";
-        json << "\"throttle_ratio\":" << data.throttle_ratio;
+        json << "\"throttle_ratio\":" << data.throttle_ratio << ",";
+        json << "\"on_ground\":" << (data.on_ground ? "true" : "false");
         json << "}\n";
 
         std::string data_str = json.str();
@@ -333,7 +330,8 @@ namespace ISFP {
                 client_connected_ = false;
                 closesocket(client_socket_);
                 client_socket_ = INVALID_SOCKET;
-                QueueMainThreadTask(MainThreadTaskType::DESTROY_ALL_AIRCRAFT);
+                // Full cleanup: models + players + ATC + EFB results
+                QueueMainThreadTask(MainThreadTaskType::DESTROY_AND_CLEAR);
                 Logger::Network("ISFP-xLink:Client:客户端已断开连接\n");
             }
             return false;
@@ -361,7 +359,8 @@ namespace ISFP {
                 client_connected_ = false;
                 closesocket(client_socket_);
                 client_socket_ = INVALID_SOCKET;
-                QueueMainThreadTask(MainThreadTaskType::DESTROY_ALL_AIRCRAFT);
+                // Full cleanup: models + players + ATC + EFB results
+                QueueMainThreadTask(MainThreadTaskType::DESTROY_AND_CLEAR);
                 Logger::Network("ISFP-xLink:Client:客户端已断开连接\n");
             }
             return false;
@@ -409,13 +408,14 @@ namespace ISFP {
                 Rcv_Thread.detach();
         }
 #pragma warning(pop)
-        Rcv_Buffer.clear();
     }
 
     // Receive thread: read data from client
     void NetworkManager::RevData(int epoch) {
         char buffer[4096];
-        std::string Tmp_Buffer;
+        // 每连接独立的接收缓冲 (局部): 新实例 detach 启动时旧线程可能还
+        // 活着, 共享成员会双线程并发写 std::string -> 堆损坏 (C1)
+        std::string Rcv_Buffer;
 
         while (running_) {
             // If epoch changed, a newer RevData thread was started — exit immediately
@@ -465,6 +465,12 @@ namespace ISFP {
 
             buffer[Rcv_Len] = '\0';
             Rcv_Buffer += buffer;
+            // 故障/恶意客户端持续发送无换行的流会让缓冲无限增长 (OOM)
+            // -> 超 1MB 丢弃 (M3)
+            if (Rcv_Buffer.size() > 1024 * 1024) {
+                Logger::Network("ISFP-xLink:RecvData:接收缓冲超限, 已丢弃\n");
+                Rcv_Buffer.clear();
+            }
 
             size_t pos;
             while ((pos = Rcv_Buffer.find('\n')) != std::string::npos) {
@@ -482,6 +488,38 @@ namespace ISFP {
     }
 
     // Parse client JSON data and update player list
+    // 可选的每机灯光开关: 顶层扁平字段 (snake_case / camelCase 均可) 或
+    // "lights" 嵌套对象 (短键)。任一项存在即视为显式灯光 (lights_known),
+    // 未提供的项置 false。FSD9/API 原始包不带这些字段 -> 启发式接管。
+    static bool ParseLights(const json& player, FlightData& data) {
+        const json* lo = (player.contains("lights") && player["lights"].is_object())
+                         ? &player["lights"] : nullptr;
+        auto rd = [&](std::initializer_list<const char*> flats,
+                      const char* nested) -> int {
+            for (const char* k : flats) {
+                if (player.contains(k) && player[k].is_boolean())
+                    return player[k].get<bool>() ? 1 : 0;
+            }
+            if (lo && nested && lo->contains(nested) && (*lo)[nested].is_boolean())
+                return (*lo)[nested].get<bool>() ? 1 : 0;
+            return -1;
+        };
+        const int nav     = rd({"nav_lights_on", "navLightsOn", "nav_lites_on"}, "nav");
+        const int taxi    = rd({"taxi_lights_on", "taxiLightsOn", "taxi_lites_on"}, "taxi");
+        const int landing = rd({"landing_lights_on", "landingLightsOn", "landing_lites_on"}, "landing");
+        const int beacon  = rd({"beacon_lights_on", "beaconLightsOn", "beacon_lites_on"}, "beacon");
+        const int strobe  = rd({"strobe_lights_on", "strobeLightsOn", "strobe_lites_on"}, "strobe");
+        if (nav < 0 && taxi < 0 && landing < 0 && beacon < 0 && strobe < 0)
+            return false;
+        data.lights_known = true;
+        data.lights_nav = nav > 0;
+        data.lights_taxi = taxi > 0;
+        data.lights_landing = landing > 0;
+        data.lights_beacon = beacon > 0;
+        data.lights_strobe = strobe > 0;
+        return true;
+    }
+
     void NetworkManager::ProcessRcvJson(const std::string& json_str) {
         try {
             json Raw_Data = json::parse(json_str);
@@ -546,7 +584,6 @@ namespace ISFP {
                     std::lock_guard<std::mutex> lock(g_atc_mutex);
                     g_atc_list = temp_atc;
                 }
-                Logger::Network(("ISFP-xLink:ATC:收到管制员数据 " + std::to_string(temp_atc.size()) + " 条\n").c_str());
                 return;
             }
 
@@ -568,32 +605,57 @@ namespace ISFP {
             if (data_type == "Send:OPD:FSD9") {
                 std::vector<ISFP::FlightData> temp_players;
 
+                int bad_players = 0;
                 for (const auto& player : player_list) {
-                    // Parse flight data for all players
-                    ISFP::FlightData data{};
-                    data.valid = true;
-                    data.latitude = player["latitude"].get<double>();
-                    data.longitude = player["longitude"].get<double>();
-                    data.altitude_msl = player.contains("altitude") ? player["altitude"].get<double>() : 0.0;
-                    data.pitch = player.contains("pitch") ? player["pitch"].get<float>() : 0.0f;
-                    data.bank = player.contains("bank") ? player["bank"].get<float>() : 0.0f;
-                    data.heading = player.contains("heading") ? player["heading"].get<float>() : 0.0f;
-                    data.groundspeed = player.contains("ground_speed") ? player["ground_speed"].get<float>() : 0.0f;
-                    data.callsign = player.contains("callsign") ? player["callsign"].get<std::string>() : "QuanQuan";
-                    data.aircraft = player.contains("aircraft") ? player["aircraft"].get<std::string>() : "A319";
-                    data.aircraft_family = player.contains("aircraft_family") ? player["aircraft_family"].get<std::string>() : "";
-                    data.last_update_time = XPLMGetElapsedTime();
+                    // 单玩家解析异常只丢弃该玩家, 不再丢弃整个数据包 (M1)
+                    try {
+                        ISFP::FlightData data{};
+                        data.valid = true;
+                        data.latitude = player["latitude"].get<double>();
+                        data.longitude = player["longitude"].get<double>();
+                        // 高度统一存为米: 上游 altitude_msl 与 altitude 都是英尺
+                        if (player.contains("altitude_msl") && player["altitude_msl"].is_number())
+                            data.altitude_msl = player["altitude_msl"].get<double>() * 0.3048;
+                        else if (player.contains("altitude") && player["altitude"].is_number())
+                            data.altitude_msl = player["altitude"].get<double>() * 0.3048;
+                        data.pitch = player.contains("pitch") ? player["pitch"].get<float>() : 0.0f;
+                        data.bank = player.contains("bank") ? player["bank"].get<float>() : 0.0f;
+                        data.heading = player.contains("heading") ? player["heading"].get<float>() : 0.0f;
+                        data.groundspeed = player.contains("ground_speed") ? player["ground_speed"].get<float>() : 0.0f;
+                        data.callsign = player.contains("callsign") ? player["callsign"].get<std::string>() : "";
+                        data.aircraft = player.contains("aircraft") ? player["aircraft"].get<std::string>() : "A319";
+                        data.aircraft_family = player.contains("aircraft_family") ? player["aircraft_family"].get<std::string>() : "";
+                        ParseLights(player, data);
+                        data.on_ground = player.contains("on_ground")
+                            && player["on_ground"].is_boolean()
+                            && player["on_ground"].get<bool>();
+                        data.last_update_time = SteadyNowSeconds();
 
-                    temp_players.push_back(data);
+                        // 无呼号: 无法按呼号稳定建键 (原默认 "QuanQuan" 会让
+                        // 多架飞机互相覆盖同一份样本缓冲) -> 跳过 (M4)
+                        if (data.callsign.empty()) continue;
+
+                        temp_players.push_back(data);
+                    } catch (const std::exception& e) {
+                        ++bad_players;
+                        if (g_csl_log_enabled) {
+                            Logger::Network((std::string)"ISFP-xLink:JsonParse:玩家数据异常已跳过: " + e.what() + "\n");
+                        }
+                    }
+                }
+                if (bad_players > 0) {
+                    Logger::Network(("ISFP-xLink:JsonParse:FSD9 异常玩家 " + std::to_string(bad_players)
+                                     + " 个已跳过, 其余正常处理\n").c_str());
                 }
 
                 // Update global player data (thread-safe)
                 std::lock_guard<std::mutex> lock(ISFP::g_player_mutex);
                 ISFP::g_valid_players = temp_players;
 
-                // Sync draw list
-                std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
-                g_draw_players = temp_players;
+                // 标签绘制列表 g_draw_players 不在此写入: 它由
+                // CSLManager::TickInterpolation 独占 (插值位姿, 10Hz)。
+                // 原做法在网络线程写入原始包位姿 (1Hz), 两个写入者交替 ->
+                // 标签在每次收包瞬间向前跳 ~6 秒航程再弹回 = 持续闪烁。
 
                 if (g_csl_log_enabled) {
                     Logger::Network(("ISFP-xLink:CSL:FSD9 mode - players: " + std::to_string(temp_players.size()) + "\n").c_str());
@@ -642,40 +704,64 @@ namespace ISFP {
             std::vector<ISFP::FlightData> temp_players;
             int filtered_out = 0;
 
+            int bad_players = 0;
             for (const auto& player : player_list) {
-                int player_cid = player["cid"].get<int>();
-                if (player_cid == my_cid) continue;
+                // 单玩家解析异常只丢弃该玩家, 不再丢弃整个数据包 (M1)
+                try {
+                    int player_cid = player["cid"].get<int>();
+                    if (player_cid == my_cid) continue;
 
-                double p_lat = player["latitude"].get<double>();
-                double p_lon = player["longitude"].get<double>();
-                double dist = HaversineDistance(self_lat, self_lon, p_lat, p_lon);
+                    double p_lat = player["latitude"].get<double>();
+                    double p_lon = player["longitude"].get<double>();
+                    double dist = HaversineDistance(self_lat, self_lon, p_lat, p_lon);
 
-                if (dist > MAX_RADIUS) {
-                    if (g_csl_log_enabled) {
-                        Logger::Network(("ISFP-xLink:CSL:API mode - filtered out (distance " +
-                            std::to_string(dist) + "km > " + std::to_string(MAX_RADIUS) + "km): " +
-                            player["callsign"].get<std::string>() + "\n").c_str());
+                    if (dist > MAX_RADIUS) {
+                        if (g_csl_log_enabled) {
+                            Logger::Network(("ISFP-xLink:CSL:API mode - filtered out (distance " +
+                                std::to_string(dist) + "km > " + std::to_string(MAX_RADIUS) + "km): " +
+                                player["callsign"].get<std::string>() + "\n").c_str());
+                        }
+                        filtered_out++;
+                        continue;
                     }
-                    filtered_out++;
-                    continue;
+
+                    // Parse flight data
+                    ISFP::FlightData data{};
+                    data.valid = true;
+                    data.latitude = p_lat;
+                    data.longitude = p_lon;
+                    // 高度统一存为米, 规则同 FSD9 分支
+                    if (player.contains("altitude_msl") && player["altitude_msl"].is_number())
+                        data.altitude_msl = player["altitude_msl"].get<double>() * 0.3048;
+                    else if (player.contains("altitude") && player["altitude"].is_number())
+                        data.altitude_msl = player["altitude"].get<double>() * 0.3048;
+                    data.pitch = player.contains("pitch") ? player["pitch"].get<float>() : 0.0f;
+                    data.bank = player.contains("bank") ? player["bank"].get<float>() : 0.0f;
+                    data.heading = player.contains("heading") ? player["heading"].get<float>() : 0.0f;
+                    data.groundspeed = player.contains("ground_speed") ? player["ground_speed"].get<float>() : 0.0f;
+                    data.callsign = player.contains("callsign") ? player["callsign"].get<std::string>() : "";
+                    data.aircraft = player.contains("aircraft") ? player["aircraft"].get<std::string>() : "A319";
+                    data.aircraft_family = player.contains("family") ? player["family"].get<std::string>() : "";
+                    data.on_ground = player.contains("on_ground") &&
+                        player["on_ground"].is_boolean() &&
+                        player["on_ground"].get<bool>();
+                    ParseLights(player, data);
+                    data.last_update_time = SteadyNowSeconds();
+
+                    // 无呼号跳过, 防 "QuanQuan" 碰撞 (M4)
+                    if (data.callsign.empty()) continue;
+
+                    temp_players.push_back(data);
+                } catch (const std::exception& e) {
+                    ++bad_players;
+                    if (g_csl_log_enabled) {
+                        Logger::Network((std::string)"ISFP-xLink:JsonParse:玩家数据异常已跳过: " + e.what() + "\n");
+                    }
                 }
-
-                // Parse flight data
-                ISFP::FlightData data{};
-                data.valid = true;
-                data.latitude = p_lat;
-                data.longitude = p_lon;
-                data.altitude_msl = player["altitude"].get<double>();
-                data.pitch = player.contains("pitch") ? player["pitch"].get<float>() : 0.0f;
-                data.bank = player.contains("bank") ? player["bank"].get<float>() : 0.0f;
-                data.heading = player.contains("heading") ? player["heading"].get<float>() : 0.0f;
-                data.groundspeed = player.contains("ground_speed") ? player["ground_speed"].get<float>() : 0.0f;
-                data.callsign = player.contains("callsign") ? player["callsign"].get<std::string>() : "QuanQuan";
-                data.aircraft = player.contains("aircraft") ? player["aircraft"].get<std::string>() : "A319";
-                data.aircraft_family = player.contains("family") ? player["family"].get<std::string>() : "";
-                data.last_update_time = XPLMGetElapsedTime();
-
-                temp_players.push_back(data);
+            }
+            if (bad_players > 0) {
+                Logger::Network(("ISFP-xLink:JsonParse:API 异常玩家 " + std::to_string(bad_players)
+                                 + " 个已跳过, 其余正常处理\n").c_str());
             }
 
             if (g_csl_log_enabled) {
@@ -687,9 +773,7 @@ namespace ISFP {
             std::lock_guard<std::mutex> lock(ISFP::g_player_mutex);
             ISFP::g_valid_players = temp_players;
 
-            // Sync draw list
-            std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
-            g_draw_players = temp_players;
+            // 同 FSD9 路径: 标签列表由 TickInterpolation 独占 (见上注释)
 
             Logger::Network(("ISFP-xLink:CSL:有效玩家数量：" + std::to_string(temp_players.size()) + "\n").c_str());
         }

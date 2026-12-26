@@ -1,4 +1,5 @@
-#include "isfp_plugin.h"
+#include "config_manager.h"
+#include "utils.h"
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -46,7 +47,18 @@ void ConfigManager::RegisterDefaults() {
     Register("plugin.fsd.enabled",           true,        "FSD server active on startup",                      "plugin");
     Register("plugin.csl.enabled",           true,        "CSL model rendering active on startup",             "plugin");
     Register("plugin.csl.log_enabled",       false,       "Enable CSL debug logging to X-Plane log.txt",        "plugin");
+    Register("plugin.csl.lights.enabled",    true,        "Per-aircraft light/gear simulation on CSL models",  "plugin");
+    Register("plugin.csl.fallback_model",    "A320",      "Model used for players without aircraft type (empty = label only)", "plugin");
     Register("plugin.mouseyoke.hidden",      false,       "Hide the on-screen yoke / control-surface indicator", "plugin");
+    Register("plugin.navdisplay.enabled",    false,       "Nav display window visible on startup",             "plugin");
+    Register("plugin.navdisplay.window.width", 420,       "Nav display window width (pixels)",                "plugin");
+    Register("plugin.navdisplay.window.height", 420,      "Nav display window height (pixels)",               "plugin");
+    Register("plugin.navdisplay.style",      0,           "Nav display map style: 0=classic, 1=AMap day, 2=AMap night", "plugin");
+    Register("plugin.navdisplay.plane.mode", "auto",       "Own-aircraft icon mode: auto, force2d, force3d",              "plugin");
+    Register("plugin.navdisplay.plane3d.trigger", "tilt",  "3D model activation: tilt (camera tilt) or nav (Nav mode)",   "plugin");
+    Register("plugin.navdisplay.plane.icon_size", 26,      "2D own-aircraft icon size (pixels)",                          "plugin");
+    Register("plugin.navdisplay.plane.model_size", 72,     "3D own-aircraft model render size (pixels)",                  "plugin");
+    Register("plugin.navdisplay.plane.shadow", true,       "Draw a soft shadow under the own-aircraft icon",              "plugin");
 
     // ── hotkey ────────────────────────────────────────────
     Register("hotkey.toggle_ui.vkey",        73,          "Virtual-key code of the UI toggle hotkey",           "hotkey");
@@ -57,6 +69,10 @@ void ConfigManager::RegisterDefaults() {
     Register("hotkey.mouseyoke.ctrl",        false,       "Ctrl modifier for the mouse-roller hotkey",         "hotkey");
     Register("hotkey.mouseyoke.shift",       false,       "Shift modifier for the mouse-roller hotkey",        "hotkey");
     Register("hotkey.mouseyoke.alt",         false,       "Alt modifier for the mouse-roller hotkey",          "hotkey");
+    Register("hotkey.navdisplay.vkey",       0,           "Virtual-key code of the nav-display toggle hotkey", "hotkey");
+    Register("hotkey.navdisplay.ctrl",       false,       "Ctrl modifier for the nav-display hotkey",          "hotkey");
+    Register("hotkey.navdisplay.shift",      false,       "Shift modifier for the nav-display hotkey",         "hotkey");
+    Register("hotkey.navdisplay.alt",        false,       "Alt modifier for the nav-display hotkey",           "hotkey");
 }
 
 // ==================== File I/O ====================

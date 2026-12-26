@@ -1,5 +1,6 @@
 #include <imgui.h>
 #include "imgui_internal.h"
+#include "mapping/csl_manager.h"
 #include "imgui_manager.h"
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -14,9 +15,18 @@ void ImGuiManager::RenderCSLModelsPage() {
     ImGui::Text("%s", GetText(StringID::CSLMapping_Title));
     ImGui::Separator();
 
-    // Load current CSL config
-    CSLConfig cur_cfg;
-    bool cfg_ok = LoadCSLConfig(cur_cfg);
+    // Load current CSL config (仅首次打开面板时读文件; 原做法每帧
+    // LoadCSLConfig + 解析 CSL_Config.json, 一秒刷几十条日志/两次文件 IO)
+    static CSLConfig s_cur_cfg;
+    static bool s_cfg_ok = false;
+    static bool s_cfg_loaded = false;
+    static bool s_map_loaded = false;   // 机型映射列表缓存标记 (按钮区先于列表段使用)
+    if (!s_cfg_loaded) {
+        s_cfg_ok = LoadCSLConfig(s_cur_cfg);
+        s_cfg_loaded = true;
+    }
+    const bool cfg_ok = s_cfg_ok;
+    const CSLConfig& cur_cfg = s_cur_cfg;
 
     // Initialize path buffer
     static bool s_path_inited = false;
@@ -61,31 +71,36 @@ void ImGuiManager::RenderCSLModelsPage() {
             new_cfg.csl_path = csl_path_buf_;
             SaveCSLConfig(new_cfg);
             ValidateAndUpdateCSLConfig();
+            s_cfg_loaded = false;   // 下帧重读 (按钮路径才会重载配置)
+            s_map_loaded = false;
             Logger::ImGui(("ISFP-xLink:CSL:Path changed to: " + std::string(csl_path_buf_) + "\n").c_str());
         }
     }
     ImGui::SameLine();
     if (ImGui::Button(g_language == Language::CN ? "\xe9\x87\x8d\xe6\x96\xb0\xe6\x89\xab\xe6\x8f\x8f" : "Rescan", ImVec2(120, 28))) {
         ValidateAndUpdateCSLConfig();
+        s_cfg_loaded = false;
+        s_map_loaded = false;
     }
 
     ImGui::Dummy(ImVec2(0, 10));
     ImGui::Separator();
 
-    std::ifstream cfg_file(GetConfigFilePath());
-    if (!cfg_file.is_open()) {
+    static json s_aircraft_map;
+    if (!s_map_loaded) {
+        std::ifstream cfg_file(GetConfigFilePath());
+        if (cfg_file.is_open()) {
+            json cfg_json = json::parse(cfg_file, nullptr, false);
+            if (!cfg_json.is_discarded() && cfg_json.contains("aircraft_mapped"))
+                s_aircraft_map = cfg_json["aircraft_mapped"];
+        }
+        s_map_loaded = true;
+    }
+    const json& aircraft_map = s_aircraft_map;
+    if (!aircraft_map.is_object() || aircraft_map.empty()) {
         ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f), "%s", GetText(StringID::NoMappedAircraft));
         return;
     }
-
-    json cfg_json = json::parse(cfg_file, nullptr, false);
-    cfg_file.close();
-    if (cfg_json.is_discarded() || !cfg_json.contains("aircraft_mapped")) {
-        ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f), "%s", GetText(StringID::NoMappedAircraft));
-        return;
-    }
-
-    json aircraft_map = cfg_json["aircraft_mapped"];
     if (aircraft_map.empty()) {
         ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f), "%s", GetText(StringID::NoMappedAircraft));
         return;
