@@ -2,7 +2,7 @@
 #define UTILS_H
 
 #include <string>
-#include "isfp_plugin.h"
+#include "isfp_base.h"
 
 namespace ISFP {
 
@@ -15,6 +15,9 @@ double HaversineDistance(double lat1, double lon1, double lat2, double lon2);
 // Extract airline code from callsign (e.g. "CCA1234" -> "CCA")
 std::string ExtractAirlineCode(const std::string& callsign);
 
+// X-Plane 插件 Profiles 目录 (Resources/plugins/ISFP_xLink/Profiles)
+std::string GetProfilesPath();
+
 // Predict aircraft position from groundspeed and heading (delta_time in seconds)
 void PredictAircraftPosition(double& lat, double& lon,
                              float heading, float groundspeed,
@@ -22,6 +25,10 @@ void PredictAircraftPosition(double& lat, double& lon,
 
 // Check whether game keyboard input should be blocked (e.g. during text input or key binding)
 bool IsGameInputBlocked();
+
+// Thread-safe monotonic clock in seconds (steady_clock). Used to stamp CSL
+// packets from the network thread; do NOT mix with XPLMGetElapsedTime().
+double SteadyNowSeconds();
 
 } // namespace ISFP
 

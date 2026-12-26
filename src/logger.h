@@ -10,6 +10,7 @@ public:
     static void Init(const std::string& logs_dir, bool enabled);
     static void SetEnabled(bool enabled);
     static void Shutdown();
+    static void Stage(int n, const char* desc = nullptr);
 
     static void Network(const std::string& msg);
     static void ImGui(const std::string& msg);

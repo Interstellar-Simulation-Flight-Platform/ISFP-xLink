@@ -1,6 +1,9 @@
 #include <imgui.h>
 #include "imgui_internal.h"
 #include "imgui_impl_opengl2.h"
+#include "network_manager.h"
+#include "mapping/csl_manager.h"
+#include "config_manager.h"
 #include "imgui_manager.h"
 #include "utils.h"
 #include <windows.h>
@@ -570,6 +573,9 @@ void ImGuiManager::RenderHotkeyBindingPopup() {
             } else if (binding_target_ == BindTarget::TOGGLE_MOUSE_ROLLER) {
                 target_hk = &g_mouseyoke_hotkey;
                 cfg_prefix = "hotkey.mouseyoke";
+            } else if (binding_target_ == BindTarget::TOGGLE_NAV_DISPLAY) {
+                target_hk = &g_navdisplay_hotkey;
+                cfg_prefix = "hotkey.navdisplay";
             }
             if (target_hk) {
                 *target_hk = pending_hotkey_;

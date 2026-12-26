@@ -6,6 +6,38 @@
 
  /*
  更新日志:
+  - **v1.3.03 (2026-10-24)**:
+  - 新增:功能:滑行指引系统
+  - 新增:功能:滑行走廊光点指引(圆形OBJ灯珠+发光光晕,箭头/光点二选一,菜单Switch:CorridorStyle切换)
+  - 新增:功能:机场平面地图
+  - 新增:功能:地图点击规划滑行路线(A\*搜索apt.dat地面网络,世界内走廊+地图高亮显示)
+  - 新增:功能:起飞滑行路线偏好(点击跑道附近自动启用,优先沿跑道方向长距离滑行,末端才切换滑行道)
+  - 优化:功能:主滑行道随飞机位置选择-飞机靠跑道时沿贴跑道平行道长距离滑行,否则用第二根滑行道
+  - 新增:功能:滑行路线支持从飞机后方生成(多起点评估,倒退滑行进入路线)
+  - 修复:功能:CSL映射飞机移动时会出现瞬移
+  - 修复:功能:滑行路线走廊从机头前方24m开始,避免渲染在机身下穿模进机舱
+  - 优化:功能:滑行路线转弯区域合并为单段相切圆弧,消除转弯处的多余碎线段
+  - 优化:功能:转弯圆弧半径提升至30m并允许回吞入口直线段,转弯平滑圆润,消除箭头90度跳变
+  - 优化:功能:机场平面地图数据源切换为Geo.ISFP-cPak(优先插件目录Data,回退X-Plane根目录Data,不再解析apt.dat与tgx)
+  - 新增:功能:GEO数据随插件部署(插件目录Data/Airport源文件+Data/Geo.ISFP-cPak运行时包)
+  - 修复:功能:滑行路线转弯圆弧圆心选在外侧导致弧线绕反+折线回折(转角尖角/轨道交叉/箭头错位)
+  - 修复:功能:滑行走廊冲过终点无限延长-近U形回头切点爆炸+远距离相交点无约束+尾巴反向回头三项修复
+  - 修复:功能:走廊沿末段方向无限延伸-PoseAt按固定步长索引路线2m采样导致8倍越界外推,改为样本自带弧长+二分查找定位
+  - 新增:功能:起飞模式推尾起始-路线从机尾方向生成时先沿机身纵轴直线倒退至滑行道,再以单段圆弧转入滑行道
+  - 修复:功能:推尾直线与机身轴线对齐-机尾射线接近路网即拼接(不再要求与首段边精确相交),消除机尾侧向偏移
+  - 修复:功能:推尾路径偏离机身轴线-原路线首段与机尾轴对齐时直接沿引导线行驳(不重规划),发散时机尾直线延伸至首个路网穿越点并将转弯弧烘焙进路线(地图与走廊一致)
+  - 优化:功能:推尾直线延伸至机尾射线穿越的首个路网边(垂直到下方滑行道),在穿越点重新规划后续路线(两端点分别A*取最优),不再提前拐向侧向边
+  - 修复:功能:滑行指引与nav_disp路径位置不符-圆弧拟合加保真度闸门(偏差≤2m),超限回退精确跟随nav_disp折线(曲线/大转角不再切角)
+  - 升级:功能:适配新版GDE容器v3(ISFP-Geo-2026,分片RK+包裹CK+内联nonce+尾部HMAC-SHA256)，NavGeoPak重写并合入nav_display
+  - 优化:功能:单机场驻留内存-移除多机场缓存，切换时销毁当前机场数据后按需解包提取下一个
+  - 工具:新增tools/pack_geo.py(v3打包器，含新魔数)
+  - 修复:GDE:导出过程打包进Backup/.orig.json/.saveN.json/的.bak备份文件-导出执行器过滤器与pack_geo.py同步加固
+  - 修复:功能:主面板点X关闭后全部快捷键失效-ImGui帧停止后IsAnyItemActive/WantTextInput冻结为真,状态闸门改为仅面板可见时生效(三个热键轮询统一修复)
+  - 修复:功能:快捷键点击后会反复触发
+  - 修复:功能:窗口在隐藏状态下仍然被阻塞
+  - **v1.2.10 (2026-08-22)**:
+  - 修复:功能:MouseYoke开启后约5分钟失效
+  - 修复:功能:MouseYoke热键切换逻辑反转
   - **v1.2.8 (2026-06-19)**:
   - 修复:功能:管制员信息不显示
   - **v1.2.7 (2026-06-19)**:
@@ -29,9 +61,17 @@
   - 首发正式版本，支持 X-Plane 全版本连飞接入、完整 FSD 协议适配、模拟器内置菜单管理全套插件能力。
 */
 
-#include "isfp_plugin.h"
+#include "isfp_base.h"
+#include "config_manager.h"
+#include "network_manager.h"
+#include "simulator_data_manager.h"
+#include "mapping/csl_manager.h"
+#include "mapping/wakeflow.h"
+#include "mapping/light_simulator.h"
 #include "imgui_manager.h"
 #include "mouse_yoke.h"
+#include "nav_display.h"
+#include "taxi_nav.h"
 #include "utils.h"
 #include "logger.h"
 #include "XPLMMenus.h"
@@ -39,6 +79,7 @@
 #include <XPLMDisplay.h>
 #include "XPLMGraphics.h"
 #include "XPLMUtilities.h"
+#include "XPLMNavigation.h"
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -64,6 +105,12 @@ static float FlightLoopCallback(float inElapsedSinceLastCall,
                                  int inCounter, 
                                  void* inRef);
 
+// Forward declaration for per-frame CSL interpolation loop
+static float CSLFrameLoopCallback(float inElapsedSinceLastCall,
+                                  float inElapsedTimeSinceLastFlightLoop,
+                                  int inCounter,
+                                  void* inRef);
+
 namespace ISFP {
 	class CSLAircraft;
 
@@ -78,6 +125,7 @@ namespace ISFP {
     // Plugin state
     static std::atomic<bool> g_plugin_enabled{false};
     static XPLMFlightLoopID g_flight_loop_id = nullptr;
+    static XPLMFlightLoopID g_csl_frame_loop_id = nullptr;
 
     // Configuration
     static std::string g_host = DEFAULT_HOST;
@@ -101,10 +149,12 @@ namespace ISFP {
     Language g_language = Language::CN;
 
     // Hotkey
+    // NOTE: All global hotkey polling lives in ImGuiManager::Render()
+    // (CheckGlobalHotkey / CheckGlobalMouseRollerHotkey /
+    // CheckGlobalNavDisplayHotkey). Do not poll them from the flight loop as
+    // well — two independent edge detectors toggle a feature twice per press.
     HotkeyBinding g_hotkey;
     HotkeyBinding g_mouseyoke_hotkey;
-    static bool g_hotkey_was_down = false;  // prevent repeated toggles while held
-    static bool g_mouseyoke_hotkey_was_down = false;
 
     //CSL Config
     std::vector<FlightData> g_valid_players;
@@ -118,12 +168,18 @@ namespace ISFP {
     std::string g_efb_weather_result;
     std::mutex g_efb_weather_mutex;
 
-    // ImGui Manager
+    // ImGui Manager (declared in imgui_manager.h, defined here)
     ImGuiManager* g_imgui = nullptr;
 
     // Mouse Yoke Manager
     MouseYokeManager* g_mouseyoke = nullptr;
     std::atomic<bool> g_mouseyoke_enabled{false};
+
+    // Nav Display Manager (defined in nav_display.cpp)
+    HotkeyBinding g_navdisplay_hotkey; // default unbound, loaded from config
+
+    // Taxi guidance corridor (TaxiNav): the pointer g_taxi_nav is defined in
+    // taxi_nav.cpp and declared extern in taxi_nav.h (included above)
 
 } // namespace ISFP
 
@@ -244,12 +300,13 @@ static int DoXPluginStart(char* outName, char* outSig, char* outDesc) {
         char xp_root[512] = {};
         XPLMGetSystemPath(xp_root);
         std::string logs_dir = std::string(xp_root) + "Resources\\plugins\\ISFP_xLink\\logs";
-        Logger::Init(logs_dir, false);
+        // enabled=true: 本次加载清理旧日志并立即开始记录 (阶段标记可见)
+        Logger::Init(logs_dir, true);
     }
     XPLMDebugString("ISFP-xLink:Start:Logger init done\n");
 
     Logger::Main("ISFP-xLink:Start:0/9 XPluginStart entered\n");
-    Logger::Main("=== XPluginStart ===");
+    Logger::Stage(1, "插件启动");
     XPLMDebugString("ISFP-xLink:Start:0/9 entered\n");
     
     g_Menu = XPLMFindPluginsMenu();
@@ -269,8 +326,9 @@ static int DoXPluginStart(char* outName, char* outSig, char* outDesc) {
     g_network = new NetworkManager();
     g_datarefs = new DataRefManager();
     g_csl = new CSLManager();
-    ValidateAndUpdateCSLConfig();
     XPLMDebugString("ISFP-xLink:Start:2-3/9 Managers created\n");
+
+    
     
     if (!g_datarefs->Initialize()) {
         XPLMDebugString("ISFP-xLink:Start:FAIL DataRef::Initialize\n");
@@ -300,6 +358,8 @@ static int DoXPluginStart(char* outName, char* outSig, char* outDesc) {
         g_fsd_enabled         = g_config->GetBool("plugin.fsd.enabled", true);
         g_csl_enabled         = g_config->GetBool("plugin.csl.enabled", true);
         g_mouseyoke_enabled   = g_config->GetBool("plugin.mouseyoke.hidden", false);
+        // NavDisplay 暂时整体禁用: 不读取配置, 恒为关闭
+        g_navdisplay_enabled  = false;
         g_csl_log_enabled     = g_config->GetBool("plugin.csl.log_enabled", false);
         g_hotkey.vkey  = g_config->GetInt("hotkey.toggle_ui.vkey", 'I');
         g_hotkey.ctrl  = g_config->GetBool("hotkey.toggle_ui.ctrl", false);
@@ -309,6 +369,11 @@ static int DoXPluginStart(char* outName, char* outSig, char* outDesc) {
         g_mouseyoke_hotkey.ctrl  = g_config->GetBool("hotkey.mouseyoke.ctrl", false);
         g_mouseyoke_hotkey.shift = g_config->GetBool("hotkey.mouseyoke.shift", false);
         g_mouseyoke_hotkey.alt   = g_config->GetBool("hotkey.mouseyoke.alt", false);
+        // 导航显示快捷键临时停用: 固定为空, 不读取配置
+        g_navdisplay_hotkey.vkey  = 0;
+        g_navdisplay_hotkey.ctrl  = false;
+        g_navdisplay_hotkey.shift = false;
+        g_navdisplay_hotkey.alt   = false;
     }
     Logger::SetEnabled(g_csl_log_enabled.load());
     SyncMenuCheckmarks();
@@ -332,6 +397,15 @@ static int DoXPluginStart(char* outName, char* outSig, char* outDesc) {
     }
     XPLMDebugString("ISFP-xLink:Start:8/9 ImGui+MouseYoke done\n");
 
+    // NavDisplay 暂时整体禁用: 不创建/初始化, 不加载 Geo 数据, 不注册窗口
+    g_navdisplay = nullptr;
+    g_taxi_nav = new TaxiNav();
+    if (!g_taxi_nav->Initialize()) {
+        XPLMDebugString("ISFP-xLink:Start:FAIL TaxiNav::Initialize\n");
+        delete g_taxi_nav;
+        g_taxi_nav = nullptr;
+    }
+
     XPLMCreateFlightLoop_t flightLoop = {0};
     flightLoop.structSize       = sizeof(XPLMCreateFlightLoop_t);
     flightLoop.phase            = xplm_FlightLoop_Phase_AfterFlightModel;
@@ -339,6 +413,16 @@ static int DoXPluginStart(char* outName, char* outSig, char* outDesc) {
     flightLoop.refcon           = nullptr;
     g_flight_loop_id = XPLMCreateFlightLoop(&flightLoop);
     if (g_flight_loop_id) XPLMScheduleFlightLoop(g_flight_loop_id, 0.1f, 1);
+
+    // CSL 位置插值用独立每帧循环: 位置更新与渲染同频, 其余逻辑仍在 10Hz 主循环
+    XPLMCreateFlightLoop_t frameLoop = {0};
+    frameLoop.structSize   = sizeof(XPLMCreateFlightLoop_t);
+    frameLoop.phase        = xplm_FlightLoop_Phase_AfterFlightModel;
+    frameLoop.callbackFunc = CSLFrameLoopCallback;
+    frameLoop.refcon       = nullptr;
+    g_csl_frame_loop_id = XPLMCreateFlightLoop(&frameLoop);
+    if (g_csl_frame_loop_id) XPLMScheduleFlightLoop(g_csl_frame_loop_id, -1.0f, 1);
+
     if (g_network) g_network->StartServer(g_port);
     if (g_csl) g_csl->Start();
     XPLMDebugString("ISFP-xLink:Start:9/9 FlightLoop+Server+CSL done\n");
@@ -378,6 +462,10 @@ PLUGIN_API void XPluginStop(void) {
             XPLMDestroyFlightLoop(g_flight_loop_id);
             g_flight_loop_id = nullptr;
         }
+        if (g_csl_frame_loop_id) {
+            XPLMDestroyFlightLoop(g_csl_frame_loop_id);
+            g_csl_frame_loop_id = nullptr;
+        }
         if(g_draw_callback_registered)
         {
             XPLMUnregisterDrawCallback(DrawCallback, xplm_Phase_Window, 1, nullptr);
@@ -393,6 +481,16 @@ PLUGIN_API void XPluginStop(void) {
             g_imgui->Shutdown();
             delete g_imgui;
             g_imgui = nullptr;
+        }
+        if (g_navdisplay) {
+            g_navdisplay->Shutdown();
+            delete g_navdisplay;
+            g_navdisplay = nullptr;
+        }
+        if (g_taxi_nav) {
+            g_taxi_nav->Shutdown();
+            delete g_taxi_nav;
+            g_taxi_nav = nullptr;
         }
         if (g_mouseyoke) {
             g_mouseyoke->Shutdown();
@@ -420,7 +518,10 @@ PLUGIN_API void XPluginStop(void) {
     __except (EXCEPTION_EXECUTE_HANDLER) {
         XPLMDebugString("ISFP-xLink:Stop:CRASH in cleanup block\n");
         g_flight_loop_id = nullptr;
+        g_csl_frame_loop_id = nullptr;
         g_imgui = nullptr;
+        g_navdisplay = nullptr;
+        g_taxi_nav = nullptr;
         g_mouseyoke = nullptr;
         g_network = nullptr;
         g_csl = nullptr;
@@ -446,7 +547,8 @@ PLUGIN_API void XPluginStop(void) {
 #pragma warning(push)
 #pragma warning(disable: 2712)
     __try {
-        Logger::Main("=== XPluginStop ===");
+        Logger::Main("ISFP-xLink:Plugin:插件已停止\n");
+        Logger::Stage(4, "插件停止");
         Logger::FlushAll();
         Logger::Shutdown();
     }
@@ -456,18 +558,30 @@ PLUGIN_API void XPluginStop(void) {
 #pragma warning(pop)
 
     XPLMDebugString("ISFP-xLink:Stop:EXIT XPluginStop\n");
-    Logger::Main("ISFP-xLink:Plugin:插件已停止\n");
 }
 
 PLUGIN_API int XPluginEnable(void) {
+    Logger::Stage(2, "插件启用");
     Logger::Main("ISFP-xLink:Plugin:插件正在启用...\n");
 
     g_plugin_enabled = true;
 
-    // Server already started in XPluginStart, just make sure flight loop is running
+    // Flight loop may have been paused while the plugin was disabled
     if (g_flight_loop_id)
     {
         XPLMScheduleFlightLoop(g_flight_loop_id, 0.1f, 1);
+    }
+    if (g_csl_frame_loop_id)
+    {
+        XPLMScheduleFlightLoop(g_csl_frame_loop_id, -1.0f, 1);
+    }
+
+    // XPluginDisable() stopped the TCP server, so it must be restarted here.
+    // Otherwise the UI/menu would still report FSD as enabled while nothing
+    // is listening and the client can never reconnect.
+    if (g_fsd_enabled.load() && g_network) {
+        g_network->StartServer(g_port);
+        Logger::Main("ISFP-xLink:Plugin:FSD服务已重新启动\n");
     }
 
     Logger::Main("ISFP-xLink:Plugin:插件已启用\n");
@@ -475,6 +589,7 @@ PLUGIN_API int XPluginEnable(void) {
 }
 
 PLUGIN_API void XPluginDisable(void) {
+    Logger::Stage(3, "插件停用");
     XPLMDebugString("ISFP-xLink:Disable:ENTER\n");
     g_plugin_enabled = false;
     if (g_network) {
@@ -511,42 +626,73 @@ static float FlightLoopCallback(float inElapsedSinceLastCall,
         return 0.1f;
     }
 
-    // ---- Hotkey polling (Shift+I by default) ----
-    if (g_hotkey.vkey > 0) {
-        bool ctrl_ok  = g_hotkey.ctrl  ? (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 : true;
-        bool shift_ok = g_hotkey.shift ? (GetAsyncKeyState(VK_SHIFT)   & 0x8000) != 0 : true;
-        bool alt_ok   = g_hotkey.alt   ? (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0 : true;
-        bool key_down = (GetAsyncKeyState(g_hotkey.vkey) & 0x8000) != 0;
-        bool hotkey_down = ctrl_ok && shift_ok && alt_ok && key_down;
-        if (hotkey_down && !g_hotkey_was_down) {
-            // Toggle UI
-            if (g_imgui) {
-                g_imgui->ToggleVisibility();
-                SyncMenuCheckmarks();
-            }
-        }
-        g_hotkey_was_down = hotkey_down;
+    // ---- Global hotkeys ----
+    // UI / MouseYoke / NavDisplay hotkeys are polled ONLY in
+    // ImGuiManager::Render() via CheckGlobalHotkey(),
+    // CheckGlobalMouseRollerHotkey() and CheckGlobalNavDisplayHotkey().
+    // Polling them here in parallel with the render path was the root cause
+    // of "one press toggles twice" (each poller keeps its own edge state).
+    // ---- End global hotkeys ----
+
+    // Keep the yoke indicator hidden
+    // X-Plane may reset eq_pfc_yoke periodically, so re-assert every frame
+    if (g_mouseyoke && g_mouseyoke_enabled.load()) {
+        g_mouseyoke->Apply();
     }
-    // Mouse-yoke hotkey
-    if (g_mouseyoke_hotkey.vkey > 0) {
-        bool ctrl_ok  = g_mouseyoke_hotkey.ctrl  ? (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 : true;
-        bool shift_ok = g_mouseyoke_hotkey.shift ? (GetAsyncKeyState(VK_SHIFT)   & 0x8000) != 0 : true;
-        bool alt_ok   = g_mouseyoke_hotkey.alt   ? (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0 : true;
-        bool key_down = (GetAsyncKeyState(g_mouseyoke_hotkey.vkey) & 0x8000) != 0;
-        bool hotkey_down = ctrl_ok && shift_ok && alt_ok && key_down;
-        if (hotkey_down && !g_mouseyoke_hotkey_was_down) {
-            g_mouseyoke_enabled = !g_mouseyoke_enabled;
-            if (g_mouseyoke) {
-                if (g_mouseyoke_enabled) {
-                    g_mouseyoke->SetHidden(false);
+
+    // Nav display: auto-detect nearest airport every ~5s and load its data.
+    // Runs regardless of window visibility so data is ready as soon as
+    // the user opens the nav display.
+    if (g_navdisplay && g_datarefs) {
+        static XPLMDataRef dr_lat = XPLMFindDataRef("sim/flightmodel/position/latitude");
+        static XPLMDataRef dr_lon = XPLMFindDataRef("sim/flightmodel/position/longitude");
+        if (dr_lat && dr_lon) {
+            // Frame-count throttle (~0.1s per loop -> 50 frames = 5s).
+            // Starts ready so the first check runs immediately on launch.
+            static int detect_counter = 50;
+            static std::string s_last_detect_icao;   // 上次记录的机场, 同机场不重复打日志
+            static bool s_locked_logged = false;
+            static bool s_none_logged = false;
+            if (++detect_counter >= 50) {
+                detect_counter = 0;
+                // The user manually selected an airport — don't override it
+                if (g_navdisplay->IsManualIcaoLocked()) {
+                    if (!s_locked_logged) {
+                        s_locked_logged = true;
+                        Logger::Main("ISFP-xLink:NavDisplay:手动锁定,跳过自动切换\n");
+                    }
                 } else {
-                    g_mouseyoke->SetHidden(true);
+                    s_locked_logged = false;
+                    float lat = static_cast<float>(XPLMGetDatad(dr_lat));
+                    float lon = static_cast<float>(XPLMGetDatad(dr_lon));
+                    // Aircraft position may not be valid on the very first
+                    // frames; retry next frame instead of waiting 5s
+                    if (lat > -0.5f && lat < 0.5f && lon > -0.5f && lon < 0.5f) {
+                        detect_counter = 49;
+                    } else {
+                        XPLMNavRef nav = XPLMFindNavAid(nullptr, nullptr, &lat, &lon, nullptr, xplm_Nav_Airport);
+                        if (nav != XPLM_NAV_NOT_FOUND) {
+                            char icao_buf[32] = { 0 };
+                            XPLMGetNavAidInfo(nav, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                              icao_buf, nullptr, nullptr);
+                            if (icao_buf[0]) {
+                                s_none_logged = false;
+                                // 每 5s 检测一次: 同一机场只记一次日志
+                                if (s_last_detect_icao != icao_buf) {
+                                    s_last_detect_icao = icao_buf;
+                                    Logger::Main((std::string)"ISFP-xLink:NavDisplay:检测到最近机场: " + icao_buf + "\n");
+                                }
+                                g_navdisplay->RequestAirport(icao_buf);
+                            }
+                        } else if (!s_none_logged) {
+                            s_none_logged = true;
+                            Logger::Main("ISFP-xLink:NavDisplay:附近未找到机场\n");
+                        }
+                    }
                 }
             }
         }
-        g_mouseyoke_hotkey_was_down = hotkey_down;
     }
-    // ---- End hotkey polling ----
 
     if (!g_network || !g_datarefs) {
         return 0.1f;
@@ -569,7 +715,7 @@ static float FlightLoopCallback(float inElapsedSinceLastCall,
         return 0.1f;
     }
 
-    // CSL更新逻辑
+    // CSL渲染:双样本插值(按呼号配对,Hermite路径平滑,渲染时钟滞后一个更新周期)
     if (!g_fsd_enabled || !g_csl || !g_csl_enabled) {
         return 0.1f;
     }
@@ -580,62 +726,27 @@ static float FlightLoopCallback(float inElapsedSinceLastCall,
         current_players = ISFP::g_valid_players;
     }
 
-    // CSLManager
-    for (size_t i = 0; i < current_players.size(); ++i) {
-        if (i >= ISFP::g_csl->GetAircraftCount()) {
-            std::string model_name = current_players[i].aircraft;
-            std::string airline_code = ExtractAirlineCode(current_players[i].callsign);
-            std::string aircraft_family = current_players[i].aircraft_family;
-            CSLAircraft* ac = ISFP::g_csl->CreateAircraftByModelName(model_name, airline_code, aircraft_family);
+    const double now_s = ISFP::SteadyNowSeconds();
+    g_csl->UpdatePlayerSamples(current_players, now_s);
 
-            // Log aircraft position if logging enabled
-            if (ac && g_csl_log_enabled) {
-                Logger::Main(("ISFP-xLink:CSL_LOG:Aircraft position -> callsign: " + current_players[i].callsign +
-                    " | lat: " + std::to_string(current_players[i].latitude) +
-                    " | lon: " + std::to_string(current_players[i].longitude) +
-                    " | alt(ft): " + std::to_string(current_players[i].altitude_msl) +
-                    " | heading: " + std::to_string(current_players[i].heading) +
-                    " | speed: " + std::to_string(current_players[i].groundspeed) + "\n").c_str());
-            }
-
-            if (!ac) continue;
-        }
-        CSLAircraft* ac = ISFP::g_csl->GetAircraft(i);
-        if (ac) {
-            FlightData predicted_pos = current_players[i];
-            // 计算时间差：当前时间 - 最后一次网络更新时间
-            double now = XPLMGetElapsedTime();
-            double delta_time = now - predicted_pos.last_update_time;
-
-            // 限制最大预测时间（防止无数据时飞机飞丢）
-            if (delta_time > 10.0) delta_time = 10.0;
-
-            // 执行位置预测
-            PredictAircraftPosition(
-                (predicted_pos.latitude),
-                (predicted_pos.longitude),
-                static_cast<float>(predicted_pos.heading),
-                static_cast<float>(predicted_pos.groundspeed),
-                delta_time
-            );
-            // 用预测后的平滑位置更新飞机
-            ac->UpdatePosition(predicted_pos);
-        }
-    }
-
-    for (size_t i = current_players.size(); i < ISFP::g_csl->GetAircraftCount(); ++i) {
-        CSLAircraft* ac = ISFP::g_csl->GetAircraft(i);
-        if (ac) ac->Hide();
-    }
+    // 位置插值由 CSLFrameLoopCallback 每帧执行, 本循环只负责 10Hz 样本处理
 
     // Return next callback interval (seconds) - 10Hz = 0.1s
     return 0.1f;
 }
 
-void OnFlightDataReceived(const ISFP::FlightData* data) {
-    if (g_csl) {
-        g_csl->UpdateAircraft(data);
-    }
+// ==================== CSL Frame Loop Callback ====================
+// 作用: 每帧执行 CSL 插值并推送实例位置, 位置更新与渲染同频 (60FPS)
+// 调用时机: X-Plane 每帧飞行模型之后 (调度间隔 -1f 表示下一帧继续调用)
+static float CSLFrameLoopCallback(float inElapsedSinceLastCall,
+                                  float inElapsedTimeSinceLastFlightLoop,
+                                  int inCounter,
+                                  void* inRef) {
+    if (!g_plugin_enabled.load()) return -1.0f;
+    if (!g_fsd_enabled || !g_csl || !g_csl_enabled) return -1.0f;
+
+    g_csl->TickInterpolation(ISFP::SteadyNowSeconds());
+    return -1.0f;
 }
 
 // ===================== Labels Drawing =====================
@@ -694,7 +805,7 @@ void RenderLabels()
 
         // 标签高度修正
         double world_x, world_y, world_z;
-        double plane_alt_m = ac.altitude_msl * 0.3048; // 英尺转米
+        double plane_alt_m = ac.altitude_msl; // 高度字段已是米
         XPLMWorldToLocal(ac.latitude, ac.longitude, plane_alt_m, &world_x, &world_y, &world_z);
         world_y += 10.0; // 飞机头顶偏移15米
 

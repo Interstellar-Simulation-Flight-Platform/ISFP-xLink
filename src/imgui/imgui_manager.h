@@ -4,7 +4,8 @@
 #include <string>
 #include <vector>
 
-#include "isfp_plugin.h"
+#include "isfp_base.h"
+#include <chrono>
 
 namespace ISFP {
 
@@ -33,9 +34,21 @@ public:
     // Key binding mode (used by XPLM key sniffer)
     bool IsBinding() const { return binding_mode_; }
 
+    // True while an ImGui text field (e.g. ICAO entry) is focused; global
+    // hotkeys should be blocked then so typed letters don't trigger them
+    bool IsTextInputActive() const;
+
     // Hide on startup preference
     bool GetHideOnStartup() const { return hide_on_startup_; }
     void SetHideOnStartup(bool v) { hide_on_startup_ = v; }
+
+    // Update nav display window rect (X-Plane coords: y-up, bottom-left origin)
+    // Called by NavDisplayManager each frame for wheel capture hit-test
+    void SetNavWindowRect(int l, int b, int r, int t) {
+        nav_win_left_ = l; nav_win_bottom_ = b;
+        nav_win_right_ = r; nav_win_top_ = t;
+        nav_win_valid_ = true;
+    }
 
     // Track whether ImGui's internal handler set the clipboard this frame
     void ResetClipboardFlag();
@@ -55,6 +68,12 @@ public:
     // Current ImGui window bounds (for mouse capture hit-test)
     int imgui_win_x_ = 0, imgui_win_y_ = 0;
     int imgui_win_w_ = 820, imgui_win_h_ = 560;
+
+    // Nav display window bounds in X-Plane screen coords (y-up, bottom-left
+    // origin): left/bottom/right/top. Used for wheel capture hit-test.
+    bool nav_win_valid_ = false;
+    int nav_win_left_ = 0, nav_win_bottom_ = 0;
+    int nav_win_right_ = 0, nav_win_top_ = 0;
 
     // String IDs for localization
     enum class StringID {
@@ -90,6 +109,7 @@ public:
         ISFPBridgeTitle, // "ISFP Connect Bridge" window title
         ToggleUIHotkey,  // "Toggle UI Shortcut" / "切换UI快捷键"
         ToggleMouseRollerHotkey, // "Show/Hide Mouse Roller" / "显示/隐藏舵面联动框"
+        ToggleNavDisplayHotkey,  // "Show/Hide Nav Display" / "显示/隐藏导航显示"
         HotkeyBind,      // "Click to bind" / "点击绑定"
         HotkeyBinding,   // "Press keys... (ESC to cancel)" / "按下按键...(ESC取消)"
         HotkeyUnbound,   // "Unbound" / "未绑定"
@@ -127,11 +147,12 @@ private:
     void ApplyFont(int index);
 
     // Which hotkey is currently being bound
-    enum class BindTarget { NONE, TOGGLE_UI, TOGGLE_MOUSE_ROLLER };
+    enum class BindTarget { NONE, TOGGLE_UI, TOGGLE_MOUSE_ROLLER, TOGGLE_NAV_DISPLAY };
 
     // Hotkey
     void CheckGlobalHotkey();
     void CheckGlobalMouseRollerHotkey();
+    void CheckGlobalNavDisplayHotkey();
     void HandleKeyBindingCapture();
     void RenderHotkeyBindingPopup();
 
@@ -176,6 +197,8 @@ private:
     bool window_geom_loaded_ = false;
     int window_x_ = 50, window_y_ = 50;
     int window_w_ = 820, window_h_ = 560;
+    bool win_geo_dirty_ = false;                    // 几何变更防抖 (拖动每帧变更)
+    std::chrono::steady_clock::time_point win_geo_dirty_t_{};
     Page current_page_ = Page::Players;
     std::string font_dir_;
     std::vector<std::string> available_fonts_;
@@ -194,6 +217,7 @@ private:
     BindTarget binding_target_ = BindTarget::NONE; // which hotkey is being bound
     bool hotkey_was_down_ = false;   // previous frame hotkey state for edge detection
     bool mouseyoke_hk_was_down_ = false; // edge detection for mouse-roller hotkey
+    bool navdisplay_hk_was_down_ = false; // edge detection for nav-display hotkey
     bool bind_captured_ = false;     // true when key has been pressed and released
     bool bind_cleared_ = false;      // true when ESC cleared the key (shows gray)
     bool bind_just_entered_ = false; // true on first frame after entering binding mode
@@ -267,6 +291,9 @@ private:
     void PushThemeColors();
     void PopThemeColors();
 };
+
+// Global instance (defined in main.cpp)
+extern ImGuiManager* g_imgui;
 
 } // namespace ISFP
 

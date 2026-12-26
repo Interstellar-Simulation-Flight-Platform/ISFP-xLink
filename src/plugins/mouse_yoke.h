@@ -1,7 +1,7 @@
 #ifndef MOUSEYOKE_H
 #define MOUSEYOKE_H
 
-#include "isfp_plugin.h"
+#include "isfp_base.h"
 #include <atomic>
 
 namespace ISFP {
@@ -21,6 +21,11 @@ public:
     // Enable / disable hiding
     void SetHidden(bool hidden);
     bool IsHidden() const { return hidden_; }
+
+    // Re-write eq_pfc_yoke according to current state
+    // Called every frame from the flight loop because X-Plane may
+    // reset the dataref periodically
+    void Apply();
 
 private:
     bool initialized_ = false;
